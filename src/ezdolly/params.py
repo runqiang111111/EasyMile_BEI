@@ -5,7 +5,7 @@ Ordre des roues partout : [FL, FR, RL, RR] = [avant-gauche, avant-droite, arrier
 Notation : r = rapport de reduction (26), R_w = rayon de roue (0.24 m), rho = rayon de virage.
 (Le rapport du yaw controller note N le rapport de reduction et r le rayon de roue.)
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 import numpy as np
 
