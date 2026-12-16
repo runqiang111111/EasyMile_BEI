@@ -1,4 +1,4 @@
-"""Modèle VEHICLE de l'EZDolly : 4 angles + 4 couples -> (v_m, psi_dot_m).
+"""Modèle VEHICLE de l'EZDolly : 4 angles + 4 couples -> (v_m, v_y, psi_dot_m).
 
 Le bloc REÇOIT les angles (rad) et couples moteurs (N.m) des quatre roues
 (FL, FR, RL, RR). Il ne calcule ni les angles Double Ackermann, ni
@@ -10,7 +10,7 @@ angles de dérive latérale *faibles* (rigidité de dérive linéaire),
 charges verticales identiques et châssis rigide.
 
 L'état interne contient la vitesse longitudinale vx, la vitesse latérale vy
-et la vitesse de lacet r. SEULES les sorties (vx, r) sont renvoyées.
+et la vitesse de lacet r. Ces trois vitesses sont renvoyées (vx, vy, r).
 Le modèle reste exploratoire : les rigidités, l'adhérence, la résistance
 de démarrage et le moment d'inertie sont des hypothèses non identifiées.
 
@@ -21,7 +21,7 @@ roulement est appliquée une fois le seuil de démarrage dépassé.
 
 from dataclasses import dataclass
 from math import atan2, cos, hypot, isfinite, pi, sin, sqrt
-from typing import Sequence, Optional
+from typing import Optional, Sequence, Tuple
 
 G = 9.81
 WHEELS = ("FL", "FR", "RL", "RR")
@@ -45,7 +45,7 @@ class VehicleParams:
     cornering_stiffness_front_n_rad: float = 60_000.0  # PAR ROUE avant
     cornering_stiffness_rear_n_rad: float = 60_000.0  # PAR ROUE arrière
     tire_road_mu: float = 0.8  # adhérence supposée, pour limiter les forces
-    yaw_inertia_kg_m2: Optional[float] = None
+    yaw_inertia_kg_m2: Optional[float] = None  # boîte homogène si None
     low_speed_regularization_m_s: float = 0.5  # valeur purement numérique
 
     def __post_init__(self) -> None:
@@ -83,13 +83,13 @@ class VehicleParams:
         return self.mass_kg * (self.body_length_m**2 + self.body_width_m**2) / 12
 
     @property
-    def positions_m(self) -> tuple[tuple[float, float], ...]:
+    def positions_m(self) -> Tuple[Tuple[float, float], ...]:
         """Coordonnées (x, y) des roues : +x avant, +y gauche."""
         x, y = self.wheelbase_m / 2, self.track_m / 2
         return ((x, y), (x, -y), (-x, y), (-x, -y))
 
 
-def _four_values(values: Sequence[float], name: str) -> tuple[float, ...]:
+def _four_values(values: Sequence[float], name: str) -> Tuple[float, ...]:
     if len(values) != 4:
         raise ValueError(f"{name} doit contenir 4 valeurs, dans l'ordre FL, FR, RL, RR")
     result = tuple(float(x) for x in values)
@@ -102,8 +102,8 @@ class EZDollyVehicle:
     """Le seul bloc VEHICLE.
 
     Entrées à chaque step : 4 braquages [rad], 4 couples moteur [N.m], dt [s].
-    Sorties à chaque step : vitesse longitudinale [m/s], lacet [rad/s].
-    La vitesse latérale vy reste un état INTERNE et n'est pas retournée.
+    Sorties à chaque step : (vx [m/s], vy [m/s], lacet [rad/s]).
+    vy est un état dynamique interne désormais accessible en sortie.
     """
 
     def __init__(
@@ -123,8 +123,8 @@ class EZDollyVehicle:
         self.vy_m_s = float(initial_lateral_speed_m_s)
 
     def _forces_and_moment(
-        self, angles: tuple[float, ...], torques: tuple[float, ...]
-    ) -> tuple[float, float, float]:
+        self, angles: Tuple[float, ...], torques: Tuple[float, ...]
+    ) -> Tuple[float, float, float]:
         """Efforts globaux (Fx, Fy, Mz) dans le repère du véhicule.
 
         Une force par roue (Fx local, Fy local) est transformée en (Fx, Fy)
@@ -182,8 +182,8 @@ class EZDollyVehicle:
         delta_ij_rad: Sequence[float],
         tau_ij_nm: Sequence[float],
         dt_s: float,
-    ) -> tuple[float, float]:
-        """Calcule un pas de simulation et renvoie UNIQUEMENT (vm, psi_dot_m).
+    ) -> Tuple[float, float, float]:
+        """Calcule un pas de simulation et renvoie (vm, vy_m_s, psi_dot_m).
 
         La résistance au démarrage est un SEUIL, pas une force supplémentaire
         à soustraire en plus du roulement. En roulant, on applique F_rr.
@@ -226,4 +226,4 @@ class EZDollyVehicle:
             if self.vm == 0.0 and abs(self.vy_m_s) < 1e-9 and abs(self.psi_dot_m) < 1e-9:
                 self.vy_m_s = self.psi_dot_m = 0.0
 
-        return self.vm, self.psi_dot_m
+        return self.vm, self.vy_m_s, self.psi_dot_m
