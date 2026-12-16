@@ -3,6 +3,18 @@
 Conventions : x vers l'avant, y vers la gauche, psi_dot > 0 a gauche.
 Ordre des roues partout : [FL, FR, RL, RR] = [avant-gauche, avant-droite, arriere-gauche, arriere-droite].
 Notation : r = rapport de reduction (26), R_w = rayon de roue (0.24 m), rho = rayon de virage.
+
+Notation Variables : 
+
+    v_m       = vitesse du vehicule mesurée [m/s]
+    delta_G_star = angle de braquage de la direction [rad] (positif a gauche)
+    psi_dot_m = vitesse de lacet [rad/s] (positif a gauche)
+    tau_G    = couple d'avance total [N.m] (positif a gauche)
+    M_G_star     = moment de lacet [N.m] (positif a gauche)
+    R       = rayon de virage [m]
+    delta_ij = table des angles de braquage de chaque roue [rad] (positif a gauche)
+    tau_ij = table des couples de chaque roue [N.m] (positif a gauche)
+
 """
 
 from dataclasses import dataclass
