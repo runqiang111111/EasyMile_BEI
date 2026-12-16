@@ -20,6 +20,11 @@ Utilisation (par les autres blocs) :
 Moteurs : chaque roue a son propre moteur, decrit par une feuille Excel "Efficiency ..." (cos phi)
 et une feuille "Carac ..." (couple max). Si les 4 moteurs sont identiques, l'optimum est la repartition
 egale (symetrie avant/arriere) ; l'optimisation devient utile quand les moteurs sont differents.
+
+Moteurs en standby (couple 0) : quand les moteurs travaillent loin de leur zone de cos phi optimal
+(faible couple), il vaut mieux en arreter certains. Le bloc compare automatiquement a chaque appel :
+traction (avant seuls), propulsion (arriere seuls) et 4 moteurs ; et un couple optimise proche de 0
+est mis a 0 exactement (voir allocation_avec_mode).
 """
 import warnings
 from functools import lru_cache
@@ -30,28 +35,19 @@ from scipy.optimize import minimize, lsq_linear
 
 try:                                   # import dans le package (src/...)
     from .params import VehicleParams, DATA_XLSX
+    from .double_ackermann import wheel_angles, wheel_speeds
 except ImportError:                    # import en script, fichiers dans le meme dossier
     from params import VehicleParams, DATA_XLSX
+    from double_ackermann import wheel_angles, wheel_speeds
 
 
 # =====================================================================================
-# 1. GEOMETRIE (TEMPORAIRE : en attendant le bloc double Ackermann d'un coequipier)
+# 1. GEOMETRIE (a partir du bloc double Ackermann)
 # =====================================================================================
-def angles_roues(delta_G_star, p):
-    """Angles de braquage des 4 roues [FL, FR, RL, RR] [rad] (double Ackermann)."""
-    t = np.tan(delta_G_star)
-    q = p.w / p.L
-    d_fl = np.arctan(t / (1 - q * t))
-    d_fr = np.arctan(t / (1 + q * t))
-    return np.array([d_fl, d_fr, -d_fl, -d_fr])   # les roues arriere braquent a l'oppose
-
-
 def vitesses_moteurs(v_m, delta_G_star, p):
-    """Vitesse de rotation de chaque moteur [tr/min].
-    En virage, chaque roue parcourt un cercle different : v_ij = v_m * (distance roue-centre du virage) / rho.
-    Puis : vitesse roue = v_ij / R_w [rad/s], vitesse moteur = r * vitesse roue, conversion en tr/min."""
-    k = 2 * np.tan(delta_G_star) / p.L                      # courbure 1/rho
-    v_ij = v_m * np.hypot(p.xs * k, 1 - p.ys * k)           # vitesse au sol de chaque roue [m/s]
+    """Vitesse de rotation de chaque moteur [tr/min], a partir des vitesses au sol v_ij du double Ackermann.
+    vitesse roue = v_ij / R_w [rad/s], vitesse moteur = r * vitesse roue, puis conversion en tr/min."""
+    v_ij = np.array(wheel_speeds(v_m, delta_G_star, p))     # vitesse au sol de chaque roue [m/s]
     return v_ij / p.R_w * p.r * 60 / (2 * np.pi)
 
 
@@ -147,34 +143,113 @@ def repartition_egale(B, V):
     return B.T @ np.linalg.solve(B @ B.T, V)
 
 
-def allocation(M_G_star, tau_G, v_m, delta_G_star, p=None,
-               feuilles_efficiency=FEUILLES_EFFICIENCY, feuilles_carac=FEUILLES_CARAC):
-    """Point d'entree du bloc : renvoie tau_ij, les 4 couples moteur [N.m] qui maximisent la somme des cos phi."""
+# Modes candidats : nom -> moteurs actifs (indices dans [FL, FR, RL, RR]). Les autres sont en standby (couple 0).
+MODES = {
+    "traction":   (0, 1),          # seuls les moteurs AVANT tournent
+    "propulsion": (2, 3),          # seuls les moteurs ARRIERE tournent
+    "4 moteurs":  (0, 1, 2, 3),
+}
+NOMS_ROUES = ("FL", "FR", "RL", "RR")
+SEUIL_ZERO = 0.5                   # [N.m] un couple optimise plus petit que ca est mis a 0 (moteur en standby)
+
+
+def optimiser(B, V, omega_ij, T_max, feuilles_efficiency, actifs=(0, 1, 2, 3)):
+    """max somme cos phi des moteurs ACTIFS  s.c.  B tau = V  et  -T_max <= tau <= T_max.
+    Les moteurs non actifs ont un couple 0 (standby). Renvoie (tau_ij, faisable)."""
+    actifs = list(actifs)
+    B_a, T_a = B[:, actifs], T_max[actifs]
+    tau_ij = np.zeros(4)
+
+    if len(actifs) == 2:
+        # 2 inconnues pour 2 equations : une seule solution, rien a optimiser
+        try:
+            tau_ij[actifs] = np.linalg.solve(B_a, V)
+        except np.linalg.LinAlgError:
+            return tau_ij, False
+    else:
+        f_a = [feuilles_efficiency[i] for i in actifs]
+        resultat = minimize(                                   # scipy MINIMISE : on minimise -(somme cos phi)
+            fun=lambda tau: -np.sum([cos_phi(t, omega_ij[i], f) for t, i, f in zip(tau, actifs, f_a)]),
+            x0=np.clip(repartition_egale(B_a, V), -T_a, T_a),  # point de depart : repartition egale
+            method="SLSQP",
+            bounds=[(-t, t) for t in T_a],
+            constraints={"type": "eq", "fun": lambda tau: B_a @ tau - V},
+            options={"ftol": 1e-10, "maxiter": 200},
+        )
+        if not resultat.success:
+            return tau_ij, False
+        tau_ij[actifs] = resultat.x
+
+    faisable = bool(np.abs(B @ tau_ij - V).max() <= 1e-3 and np.all(np.abs(tau_ij) <= T_max + 1e-9))
+    return tau_ij, faisable
+
+
+def nom_du_mode(actifs):
+    for nom, a in MODES.items():
+        if tuple(actifs) == a:
+            return nom
+    return f"{len(actifs)} moteurs (" + ", ".join(NOMS_ROUES[i] for i in actifs) + ")"
+
+
+def cos_phi_moyen_actifs(tau_ij, omega_ij, feuilles_efficiency):
+    """cos phi moyen des moteurs qui tournent (un moteur en standby ne compte pas)."""
+    actifs = tau_ij != 0
+    if not actifs.any():
+        return 0.0
+    return cos_phi_roues(tau_ij, omega_ij, feuilles_efficiency)[actifs].mean()
+
+
+def allocation_avec_mode(M_G_star, tau_G, v_m, delta_G_star, p=None,
+                         feuilles_efficiency=FEUILLES_EFFICIENCY, feuilles_carac=FEUILLES_CARAC,
+                         traction_autorisee=True):
+    """Comme allocation(), mais renvoie aussi le mode choisi : (tau_ij, mode).
+    mode = "traction", "propulsion", "4 moteurs" ou par ex. "3 moteurs (FL, FR, RL)".
+
+    Choix du mode (comparaison automatique) :
+        1. on resout le probleme pour chaque mode (traction, propulsion, 4 moteurs) ;
+        2. si un couple optimise est presque nul (|tau| < SEUIL_ZERO), on met ce moteur en standby (tau = 0)
+           et on re-optimise avec les moteurs restants ;
+        3. parmi les solutions qui respectent les contraintes, on garde celle dont les moteurs ACTIFS
+           ont le meilleur cos phi MOYEN.
+    A faible couple, 2 moteurs gagnent : chacun recoit le double de couple et se rapproche de son pic de cos phi.
+    A fort couple, les 4 moteurs gagnent (ou bien 2 moteurs seuls depasseraient T_max).
+    traction_autorisee=False : on n'utilise que le mode 4 moteurs.
+    """
     p = p or VehicleParams()
-    delta_ij = angles_roues(delta_G_star, p)
+    delta_ij = np.array(wheel_angles(delta_G_star, p))      # bloc double Ackermann
     omega_ij = vitesses_moteurs(v_m, delta_G_star, p)
     B = matrice_B(delta_ij, p)
     V = np.array([tau_G, M_G_star])
     T_max = couple_max_roues(omega_ij, feuilles_carac)
-    bornes = [(-t, t) for t in T_max]                         # -T_max <= tau_ij <= T_max
 
-    # point de depart : la repartition egale, ramenee dans les bornes
-    tau_0 = np.clip(repartition_egale(B, V), -T_max, T_max)
+    modes = MODES if traction_autorisee else {"4 moteurs": MODES["4 moteurs"]}
+    candidats = []                                           # liste de (tau_ij, mode)
+    for actifs in modes.values():
+        tau_ij, ok = optimiser(B, V, omega_ij, T_max, feuilles_efficiency, actifs)
+        if not ok:
+            continue
+        # couples presque nuls -> standby, puis on re-optimise avec les moteurs restants
+        restants = tuple(i for i in actifs if abs(tau_ij[i]) >= SEUIL_ZERO)
+        if traction_autorisee and len(restants) >= 2 and restants != tuple(actifs):
+            tau_reduit, ok_reduit = optimiser(B, V, omega_ij, T_max, feuilles_efficiency, restants)
+            if ok_reduit:
+                tau_ij, actifs = tau_reduit, restants
+        candidats.append((tau_ij, nom_du_mode(actifs)))
 
-    # scipy MINIMISE, donc on minimise -(somme des cos phi)
-    resultat = minimize(
-        fun=lambda tau: -np.sum(cos_phi_roues(tau, omega_ij, feuilles_efficiency)),
-        x0=tau_0,
-        method="SLSQP",
-        bounds=bornes,
-        constraints={"type": "eq", "fun": lambda tau: B @ tau - V},
-        options={"ftol": 1e-10, "maxiter": 200},
-    )
-    tau_ij = resultat.x
+    if candidats:
+        return max(candidats, key=lambda c: cos_phi_moyen_actifs(c[0], omega_ij, feuilles_efficiency))
 
-    # si la demande est impossible (trop de couple ou de moment pour les moteurs),
+    # aucun mode ne peut satisfaire la demande (trop de couple ou de moment pour les moteurs) :
     # on renvoie ce qui s'en approche le plus en respectant les bornes
-    if not resultat.success or np.abs(B @ tau_ij - V).max() > 1e-3:
-        warnings.warn(f"Demande infaisable (tau_G={tau_G:.0f}, M_G={M_G_star:.0f}) : on s'en approche au mieux")
-        tau_ij = lsq_linear(B, V, bounds=(-T_max, T_max)).x
+    warnings.warn(f"Demande infaisable (tau_G={tau_G:.0f}, M_G={M_G_star:.0f}) : on s'en approche au mieux")
+    return lsq_linear(B, V, bounds=(-T_max, T_max)).x, "4 moteurs"
+
+
+def allocation(M_G_star, tau_G, v_m, delta_G_star, p=None,
+               feuilles_efficiency=FEUILLES_EFFICIENCY, feuilles_carac=FEUILLES_CARAC,
+               traction_autorisee=True):
+    """Point d'entree du bloc : renvoie tau_ij, les 4 couples moteur [N.m]
+    (un moteur en standby a un couple 0, par ex. tau_RL = tau_RR = 0 en mode traction)."""
+    tau_ij, _ = allocation_avec_mode(M_G_star, tau_G, v_m, delta_G_star, p,
+                                     feuilles_efficiency, feuilles_carac, traction_autorisee)
     return tau_ij
